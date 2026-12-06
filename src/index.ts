@@ -3,6 +3,7 @@ import { McpAgent } from "agents/mcp";
 import { z } from "zod";
 import OAuthProvider, { type OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 import { handleAuthorize } from "./sso";
+import { summarizeLiveStatus, type LiveStatus } from "./fmcsa-status";
 
 // ---------------------------------------------------------------------------
 // Configuration constants — easy to correct in one place.
@@ -304,58 +305,14 @@ function renderSignals(sig: Record<string, unknown>, indent: string): string[] {
  */
 // ---------------------------------------------------------------------------
 // Live FMCSA status, read the same way by every tool (lookup_carrier, generate_investigation_report).
-//
-// QCMobile's carrier record carries three separate things that the old code collapsed into one:
-//   * allowedToOperate / oosDate  -> out-of-service orders ONLY ("Y" = no OOS order)
-//   * statusCode                  -> USDOT registration (A active, I inactive)
-//   * common/contract/brokerAuthorityStatus -> operating authority (A active, I inactive, N never granted)
-// A carrier whose authority was revoked for insurance with no OOS order reads allowedToOperate = "Y";
-// the old code printed "Authorized to operate" for it (DOT 3043555, ~105k carriers on the hub).
-//
-// QCMobile alone decides the verdict (platform rule). FMCSA's Motus registry, mirrored on the hub
-// (motus.operating_authority via the gateway RPC mcp_motus_authority), is shown on its OWN line and never
-// changes the verdict: since the 2026-05-14 migration it conflicts heavily with the legacy SAFER/MCMIS/
-// QCMobile data (it showed Werner, ~40k trucks, as revoked in June when it was not). It can also hold
-// post-migration grants that QCMobile doesn't show yet (DOT 7320887, MC49822294 granted 2026-09-24).
-// A disagreement between the two is stated in plain words, never resolved silently.
+// The rules (USDOT answer, MC answer, the "Not cleared" line, Motus on its own line) live in
+// fmcsa-status.ts; this part only fetches QCMobile, the dockets and the hub's Motus mirror.
 // ---------------------------------------------------------------------------
 
-type AuthCode = "A" | "I" | "N" | null;
-type AuthorityVerdict = {
-	authorized: boolean | null; // true = may haul for hire, false = may not, null = cannot tell
-	label: string;
-	detail: string;
-	disagreement: string | null;
-};
 type LiveFmcsa =
 	| { kind: "unavailable" }
 	| { kind: "not_found" }
-	| {
-			kind: "ok";
-			name: string;
-			dot: string;
-			mc: string | null;
-			usdot: string;
-			motus: string;
-			oos: string;
-			oosActive: boolean;
-			authority: AuthorityVerdict;
-	  };
-
-const AUTH_CODE = (v: unknown): AuthCode => {
-	const s = String(v ?? "").trim().toUpperCase();
-	return s === "A" || s === "I" || s === "N" ? s : null;
-};
-// Motor carrier (for-hire hauling) authority from one source. Broker rows alone never decide it: the hub's
-// Motus mirror is incomplete for legacy carriers (J.B. Hunt 80806 has only its HHG-broker row there), so a
-// source with no common or contract status has no opinion on carrier authority.
-function carrierAuthorityFrom(codes: { common: AuthCode; contract: AuthCode; broker: AuthCode }): "A" | "I" | "N" | null {
-	const { common, contract } = codes;
-	if (common === null && contract === null) return null;
-	if (common === "A" || contract === "A") return "A";
-	if (common === "I" || contract === "I") return "I";
-	return "N";
-}
+	| ({ kind: "ok"; name: string; dot: string; mc: string | null } & LiveStatus);
 
 async function qcmobileJson(url: string): Promise<{ ok: boolean; body: unknown }> {
 	const r = await fetch(url, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(8000) });
@@ -408,96 +365,12 @@ async function readLiveFmcsa(env: Cloudflare.Env, dot: string): Promise<LiveFmcs
 		})
 		.filter(Boolean);
 
-	// Out-of-service and USDOT status.
-	const oosDate = (carrier.oosDate as string) || (carrier.outOfServiceDate as string) || "";
-	const oosActive = String(carrier.allowedToOperate ?? "").toUpperCase() === "N" || oosDate !== "";
-	const usdotCode = String(carrier.statusCode ?? "").toUpperCase();
-	// The USDOT line answers "may this company operate a commercial vehicle at all?" (registration active,
-	// no out-of-service order). It says nothing about for-hire MC authority: a carrier keeps an active USDOT
-	// number after its authority is revoked and may still run as a private, exempt or intrastate carrier.
-	const usdot = oosActive
-		? `${usdotCode === "I" ? "Inactive" : "Active"}; NOT allowed to operate (federal out-of-service order)`
-		: usdotCode === "A"
-			? "Active; allowed to operate (no out-of-service order)"
-			: usdotCode === "I"
-				? "Inactive; not allowed to operate"
-				: `${usdotCode || "Unknown"}`;
-
-	// Operating authority, per source.
-	const qc = {
-		common: AUTH_CODE(carrier.commonAuthorityStatus),
-		contract: AUTH_CODE(carrier.contractAuthorityStatus),
-		broker: AUTH_CODE(carrier.brokerAuthorityStatus),
-	};
-	const qcCarrier = carrierAuthorityFrom(qc);
-	const mo = motus
-		? { common: AUTH_CODE(motus.common), contract: AUTH_CODE(motus.contract), broker: AUTH_CODE(motus.broker) }
-		: null;
-	const moCarrier = mo ? carrierAuthorityFrom(mo) : null;
-
-	// The verdict comes from QCMobile only. Motus is reported beside it, never merged into it.
-	const worst = qcCarrier;
-	const word = (c: "A" | "I" | "N") => (c === "A" ? "active" : c === "I" ? "inactive" : "none granted");
-	const disagreement =
-		qcCarrier !== null && moCarrier !== null && qcCarrier !== moCarrier
-			? `FMCSA QCMobile says ${word(qcCarrier)}, the Motus registry says ${word(moCarrier)}. Motus records often conflict with the legacy systems since the migration, so the status above follows QCMobile; verify on SAFER before relying on either.`
-			: qcCarrier === null && moCarrier !== null
-				? `QCMobile has no authority record; the Motus registry says ${word(moCarrier)} (possibly a post-migration record the legacy systems don't show yet). Not used for the status above.`
-				: null;
-	const brokerOnly = qc.broker === "A" && worst !== "A";
-	const fmtCodes = (c: { common: AuthCode; contract: AuthCode; broker: AuthCode }) =>
-		`common ${c.common ?? "-"}, contract ${c.contract ?? "-"}, broker ${c.broker ?? "-"}`;
-	const detail = `QCMobile: ${qcCarrier ? fmtCodes(qc) : "no authority record"}`;
-	const motusLine = !mo
-		? "Not checked"
-		: moCarrier || mo.broker
-			? `${fmtCodes(mo)}${Array.isArray(motus?.dockets) && (motus?.dockets as string[]).length ? ` (${(motus?.dockets as string[]).join(", ")})` : ""}`
-			: "No record";
-
-	// For-hire (MC) operating authority only; the USDOT line above covers registration and OOS orders.
-	// `authorized` here means "may haul regulated freight for hire across state lines".
-	let authority: AuthorityVerdict;
-	if (worst === "I") {
-		authority = {
-			authorized: false,
-			label: "INACTIVE: revoked or not reinstated. Not authorized for interstate for-hire carriage (the USDOT number may still be active)",
-			detail,
-			disagreement,
-		};
-	} else if (worst === "N" && brokerOnly) {
-		authority = { authorized: false, label: "Broker authority only: no motor carrier authority to haul for hire", detail, disagreement };
-	} else if (worst === "N") {
-		// Normal for private, exempt and intrastate carriers, so not a red flag by itself.
-		authority = { authorized: false, label: "None on file (normal for private, exempt or intrastate carriers)", detail, disagreement };
-	} else if (worst === "A") {
-		authority = {
-			authorized: !oosActive && usdotCode !== "I",
-			label:
-				oosActive || usdotCode === "I"
-					? "Active on paper, but the carrier may not operate (see USDOT status)"
-					: "ACTIVE: authorized for interstate for-hire carriage",
-			detail,
-			disagreement,
-		};
-	} else {
-		authority = {
-			authorized: null,
-			label: "Unknown: FMCSA returned no operating authority record for this DOT",
-			detail,
-			disagreement,
-		};
-	}
-
 	return {
 		kind: "ok",
 		name: (carrier.legalName as string) || (carrier.dbaName as string) || "Unknown",
 		dot: String((carrier.dotNumber as string | number) ?? dot),
 		mc: dockets.length ? dockets.join(", ") : null,
-		usdot,
-		motus: motusLine,
-		oos: oosDate ? `OUT OF SERVICE (since ${oosDate})` : oosActive ? "OUT OF SERVICE" : "Not out of service",
-		oosActive,
-		authority,
+		...summarizeLiveStatus(carrier, motus),
 	};
 }
 
@@ -505,14 +378,16 @@ async function readLiveFmcsa(env: Cloudflare.Env, dot: string): Promise<LiveFmcs
 async function fetchQcMobileIdentity(
 	env: Cloudflare.Env,
 	dot: string,
-): Promise<{ name: string; mc: string; authority: string; oos: string } | null> {
+): Promise<{ name: string; mc: string; usdot: string; authority: string; oos: string; notCleared: string | null } | null> {
 	const live = await readLiveFmcsa(env, dot);
 	if (live.kind !== "ok") return null;
 	return {
 		name: live.name,
 		mc: live.mc ?? "Not reported by FMCSA",
-		authority: `USDOT: ${live.usdot}. For-hire authority (MC): ${live.authority.label}` + (live.authority.disagreement ? ` (${live.authority.disagreement})` : ""),
+		usdot: live.usdot,
+		authority: `${live.authority.label} [${live.authority.detail}]` + (live.authority.disagreement ? ` (${live.authority.disagreement})` : ""),
 		oos: live.oos,
+		notCleared: live.notCleared,
 	};
 }
 
@@ -1146,7 +1021,7 @@ export class MyMCP extends McpAgent {
 			"lookup_carrier",
 			{
 				description:
-					"Look up a motor carrier's live FMCSA identity from the QCMobile API: USDOT operating status (active/inactive and any out-of-service order), for-hire operating authority (MC: active, inactive/revoked, broker only, or none), and MC/docket numbers, plus the TEA risk score (lower = safer) and risk tier. These are two different answers: a carrier can keep an active USDOT number after its for-hire authority is revoked. FMCSA's Motus registry is shown on its own line and never changes the authority status, because since the 2026 migration it often conflicts with the legacy records.",
+					"Look up a motor carrier's live FMCSA identity from the QCMobile API: USDOT operating status (active/inactive and any out-of-service order), for-hire operating authority (MC: active, inactive/revoked, broker only, or none), and MC/docket numbers, plus the TEA risk score (lower = safer) and risk tier. These are two different answers: a carrier can keep an active USDOT number after its for-hire authority is revoked, and FMCSA leaves an MC authority showing active for weeks after it deactivates the USDOT number; when the USDOT number is inactive or out of service while the MC authority still shows active, the output says plainly that the carrier is not cleared. FMCSA's Motus registry is shown on its own line and never changes the authority status, because since the 2026 migration it often conflicts with the legacy records.",
 				inputSchema: {
 					dot_number: z.string().describe("USDOT number of the carrier (required)."),
 					mc_number: z
@@ -1205,6 +1080,7 @@ export class MyMCP extends McpAgent {
 					`MC Number: ${mc}`,
 					`USDOT Operating Status: ${live.usdot}`,
 					`For-hire Operating Authority (MC): ${live.authority.label}`,
+					...(live.notCleared ? [live.notCleared] : []),
 					`Authority Detail (A active, I inactive, N none): ${live.authority.detail}`,
 					`Motus Registry (separate source, not used for the status above): ${live.motus}`,
 					...(live.authority.disagreement ? [`Source Note: ${live.authority.disagreement}`] : []),
@@ -1944,7 +1820,9 @@ export class MyMCP extends McpAgent {
 					`- Legal Name: ${fmt(live?.name ?? inv.target_name)}`,
 					`- DOT Number: ${dotStr}`,
 					`- MC Number: ${live ? live.mc : "Live FMCSA check unavailable; run lookup_carrier"}`,
-					`- Operating Status and For-hire Authority (live FMCSA): ${live ? live.authority : "Unavailable; run lookup_carrier"}`,
+					`- USDOT Operating Status (live FMCSA): ${live ? live.usdot : "Unavailable; run lookup_carrier"}`,
+					`- For-hire Operating Authority (MC, live FMCSA): ${live ? live.authority : "Unavailable; run lookup_carrier"}`,
+					...(live?.notCleared ? [`- **${live.notCleared}**`] : []),
 					`- Out-of-Service Status (live FMCSA): ${live ? live.oos : "Unavailable; run lookup_carrier"}`,
 					`- Principal Address: ${fmt(inv.target_address)}`,
 					"",
