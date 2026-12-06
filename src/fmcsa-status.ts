@@ -28,7 +28,7 @@ export type AuthorityVerdict = {
 };
 export type LiveStatus = {
 	usdot: string;
-	usdotState: "oos" | "inactive" | "active";
+	usdotState: "oos" | "inactive" | "active" | "unknown";
 	oos: string;
 	oosActive: boolean;
 	authority: AuthorityVerdict;
@@ -65,7 +65,15 @@ export function summarizeLiveStatus(
 	const oosDate = String(carrier.oosDate ?? carrier.outOfServiceDate ?? "").trim();
 	const oosActive = String(carrier.allowedToOperate ?? "").trim().toUpperCase() === "N" || oosDate !== "";
 	const usdotCode = String(carrier.statusCode ?? "").trim().toUpperCase();
-	const usdotState: LiveStatus["usdotState"] = oosActive ? "oos" : usdotCode === "I" ? "inactive" : "active";
+	// Only statusCode "A" counts as active. Anything else (missing, "P", an unexpected code) is unknown and never reads
+	// as cleared (Rob, 2026-12-06).
+	const usdotState: LiveStatus["usdotState"] = oosActive
+		? "oos"
+		: usdotCode === "I"
+			? "inactive"
+			: usdotCode === "A"
+				? "active"
+				: "unknown";
 	// The USDOT line answers "may this company operate a commercial vehicle at all?". It says nothing about
 	// for-hire MC authority: a carrier keeps an active USDOT number after its authority is revoked and may still
 	// run as a private, exempt or intrastate carrier.
@@ -74,7 +82,9 @@ export function summarizeLiveStatus(
 			? `OUT OF SERVICE: federal out-of-service order${oosDate ? ` since ${oosDate}` : ""} (USDOT number ${usdotCode === "I" ? "inactive" : "active"})`
 			: usdotState === "inactive"
 				? "INACTIVE: FMCSA lists this USDOT number inactive. It may not operate interstate until reactivated (there is no out-of-service order; FMCSA's allowedToOperate \"Y\" only means that)"
-				: `Active; no out-of-service order${usdotCode === "A" ? "" : usdotCode ? ` (FMCSA status code ${usdotCode})` : " (FMCSA returned no status code)"}`;
+				: usdotState === "unknown"
+					? `UNKNOWN: FMCSA ${usdotCode ? `returned status code ${usdotCode}` : "returned no status code"}, so this check can't confirm the USDOT number is active. Verify on SAFER.`
+					: "Active; no out-of-service order";
 	const usdotBlocked = usdotState !== "active";
 
 	// --- MC operating authority, per source ---
@@ -124,8 +134,10 @@ export function summarizeLiveStatus(
 		authority = { authorized: false, label: "None on file (normal for private, exempt or intrastate carriers)", detail, disagreement };
 	} else if (qcCarrier === "A") {
 		authority = {
-			authorized: !usdotBlocked,
-			label: usdotBlocked
+			authorized: usdotState === "unknown" ? null : !usdotBlocked,
+			label: usdotState === "unknown"
+				? "Shows ACTIVE, but the USDOT status is unknown, so this check can't confirm it can be used (see Not confirmed)"
+				: usdotBlocked
 				? `Still shows ACTIVE, but the USDOT number is ${usdotState === "oos" ? "under an out-of-service order" : "inactive"}, so the authority can't be used (see Not cleared)`
 				: "ACTIVE: authorized for interstate for-hire carriage",
 			detail,
@@ -148,7 +160,9 @@ export function summarizeLiveStatus(
 			? "Not cleared: FMCSA has a federal out-of-service order on this USDOT number while the MC authority still shows active. The carrier can't operate until the order is lifted."
 			: usdotState === "inactive"
 				? "Not cleared: FMCSA lists the USDOT number inactive while the MC authority still shows active. A carrier can't run interstate on an inactive USDOT number until it is reactivated."
-				: null;
+				: usdotState === "unknown"
+					? `Not confirmed: FMCSA ${usdotCode ? `returned USDOT status code ${usdotCode}` : "returned no USDOT status"} while the MC authority shows active. Verify the USDOT number on SAFER before treating the carrier as cleared.`
+					: null;
 
 	return {
 		usdot,
