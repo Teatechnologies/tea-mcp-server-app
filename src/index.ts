@@ -3,14 +3,15 @@ import { McpAgent } from "agents/mcp";
 import { z } from "zod";
 import OAuthProvider, { type OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 import { handleAuthorize } from "./sso";
-import { summarizeLiveStatus, type LiveStatus } from "./fmcsa-status";
+import { parseMotusStatus, summarizeLiveStatus, type LiveStatus, type MotusStatus } from "./fmcsa-status";
 
 // ---------------------------------------------------------------------------
 // Configuration constants — easy to correct in one place.
 //
 // TEA scores/scorecards come from real Supabase Edge Functions (Bearer
 // API-key auth). FMCSA QCMobile remains the source of truth for legal name,
-// authority status, MC/docket, and out-of-service status.
+// USDOT status, MC/docket, and out-of-service status. MC operating authority comes from FMCSA's Motus
+// registry (hub RPC motus_authority_status) where Motus has a record, else QCMobile's frozen legacy record.
 // ---------------------------------------------------------------------------
 
 // Base path for the Supabase Edge Functions, appended to SUPABASE_URL.
@@ -40,8 +41,9 @@ const RPC_CARRIERS_BY_PHONE = "get_carriers_by_phone";
 const RPC_INVESTIGATE_DOT = "investigate_dot";
 // TEA census-cache fallback for lookup_carrier when live QCMobile is unavailable.
 const RPC_LOOKUP_CARRIER_CACHED = "mcp_lookup_carrier_cached";
-// The hub's mirror of FMCSA's Motus authority registry (authorities granted or changed since 2026-05-14).
-const RPC_MOTUS_AUTHORITY = "mcp_motus_authority";
+// The hub's mirror of FMCSA's Motus authority registry (authorities granted or changed since 2026-05-14). Called
+// straight on the hub's REST API with the public anon key (not through the gateway); it decides MC authority.
+const RPC_MOTUS_AUTHORITY_STATUS = "motus_authority_status";
 const RPC_INSURANCE_COVERAGE_CHECK = "mcp_insurance_coverage_check";
 const RPC_CORRIDOR_HOT_SPOTS = "mcp_corridor_hot_spots";
 const RPC_SANCTIONS_SCREEN = "mcp_sanctions_screen";
@@ -305,8 +307,8 @@ function renderSignals(sig: Record<string, unknown>, indent: string): string[] {
  */
 // ---------------------------------------------------------------------------
 // Live FMCSA status, read the same way by every tool (lookup_carrier, generate_investigation_report).
-// The rules (USDOT answer, MC answer, the "Not cleared" line, Motus on its own line) live in
-// fmcsa-status.ts; this part only fetches QCMobile, the dockets and the hub's Motus mirror.
+// The rules (USDOT answer from QCMobile, MC answer from Motus with the legacy QCMobile record as fallback, the
+// "Not cleared" line) live in fmcsa-status.ts; this part only fetches QCMobile, the dockets and the Motus answer.
 // ---------------------------------------------------------------------------
 
 type LiveFmcsa =
@@ -318,6 +320,28 @@ async function qcmobileJson(url: string): Promise<{ ok: boolean; body: unknown }
 	const r = await fetch(url, { headers: { Accept: "application/json" }, signal: AbortSignal.timeout(8000) });
 	if (!r.ok) return { ok: false, body: null };
 	return { ok: true, body: await r.json().catch(() => null) };
+}
+
+/**
+ * FMCSA's Motus authority answer for one DOT, from the hub RPC motus_authority_status (anon key, read-only).
+ * Any failure (network, timeout, RPC not created yet, unexpected shape) returns null: the legacy record is used.
+ */
+async function fetchMotusAuthority(env: Cloudflare.Env, dot: string): Promise<MotusStatus | null> {
+	try {
+		const base = (env.SUPABASE_URL || "").replace(/\/+$/, "");
+		const key = env.SUPABASE_ANON_KEY;
+		if (!base || !key) return null;
+		const r = await fetch(`${base}/rest/v1/rpc/${RPC_MOTUS_AUTHORITY_STATUS}`, {
+			method: "POST",
+			headers: { apikey: key, Authorization: `Bearer ${key}`, "Content-Type": "application/json", Accept: "application/json" },
+			body: JSON.stringify({ p_dot: dot }),
+			signal: AbortSignal.timeout(6000),
+		});
+		if (!r.ok) return null;
+		return parseMotusStatus(await r.json().catch(() => null));
+	} catch {
+		return null;
+	}
 }
 
 async function readLiveFmcsa(env: Cloudflare.Env, dot: string): Promise<LiveFmcsa> {
@@ -332,14 +356,14 @@ async function readLiveFmcsa(env: Cloudflare.Env, dot: string): Promise<LiveFmcs
 
 	let carrierRes: { ok: boolean; body: unknown };
 	let docketRes: { ok: boolean; body: unknown } = { ok: false, body: null };
-	let motus: Record<string, unknown> | null = null;
+	let motus: MotusStatus | null = null;
 	try {
-		// The carrier record, its dockets, and the hub's Motus mirror, in parallel. Dockets and Motus are
-		// optional: a failure there never hides the carrier record.
+		// The carrier record, its dockets, and the Motus authority answer, in parallel. Dockets and Motus are
+		// optional: a failure there never hides the carrier record (Motus failing means the legacy record decides).
 		const [c, d, m] = await Promise.allSettled([
 			qcmobileJson(QCMOBILE_CARRIER_URL(dot, webKey)),
 			qcmobileJson(`${base}/docket-numbers?${key}`),
-			callGateway(env, RPC_MOTUS_AUTHORITY, { p_dot: dot }),
+			fetchMotusAuthority(env, dot),
 		]);
 		if (c.status !== "fulfilled" || !c.value.ok) return { kind: "unavailable" };
 		carrierRes = c.value;
@@ -365,12 +389,14 @@ async function readLiveFmcsa(env: Cloudflare.Env, dot: string): Promise<LiveFmcs
 		})
 		.filter(Boolean);
 
+	const live = summarizeLiveStatus(carrier, motus);
 	return {
 		kind: "ok",
 		name: (carrier.legalName as string) || (carrier.dbaName as string) || "Unknown",
 		dot: String((carrier.dotNumber as string | number) ?? dot),
-		mc: dockets.length ? dockets.join(", ") : null,
-		...summarizeLiveStatus(carrier, motus),
+		// New grants since 2026-05-14 have no QCMobile docket; the Motus docket fills in.
+		mc: dockets.length ? dockets.join(", ") : live.motusDocket ? `${live.motusDocket} (FMCSA Motus registry)` : null,
+		...live,
 	};
 }
 
@@ -385,7 +411,8 @@ async function fetchQcMobileIdentity(
 		name: live.name,
 		mc: live.mc ?? "Not reported by FMCSA",
 		usdot: live.usdot,
-		authority: `${live.authority.label} [${live.authority.detail}]` + (live.authority.disagreement ? ` (${live.authority.disagreement})` : ""),
+		authority:
+			`${live.authority.label} [${live.authority.detail}]. Source: ${live.source}` + (live.legacy ? `. ${live.legacy}` : ""),
 		oos: live.oos,
 		notCleared: live.notCleared,
 	};
@@ -1021,7 +1048,7 @@ export class MyMCP extends McpAgent {
 			"lookup_carrier",
 			{
 				description:
-					"Look up a motor carrier's live FMCSA identity from the QCMobile API: USDOT operating status (active/inactive and any out-of-service order), for-hire operating authority (MC: active, inactive/revoked, broker only, or none), and MC/docket numbers, plus the TEA risk score (lower = safer) and risk tier. These are two different answers: a carrier can keep an active USDOT number after its for-hire authority is revoked, and FMCSA leaves an MC authority showing active for weeks after it deactivates the USDOT number; when the USDOT number is inactive or out of service while the MC authority still shows active, the output says plainly that the carrier is not cleared. FMCSA's Motus registry is shown on its own line and never changes the authority status, because since the 2026 migration it often conflicts with the legacy records.",
+					"Look up a motor carrier's live FMCSA identity from the QCMobile API: USDOT operating status (active/inactive and any out-of-service order), for-hire operating authority (MC: active, inactive/suspended/revoked, pending, broker only, or none), and MC/docket numbers, plus the TEA risk score (lower = safer) and risk tier. The USDOT status and out-of-service orders come from QCMobile. MC authority comes from FMCSA's Motus registry, the system of record since FMCSA's May 14, 2026 migration, wherever Motus has a record of that kind (carrier or broker); otherwise from QCMobile's legacy record, which stopped updating on May 14, 2026 and is labeled as such. The output names the source and shows the legacy value when it differs. These are two different answers: a carrier can keep an active USDOT number after its for-hire authority is revoked, and FMCSA leaves an MC authority showing active for weeks after it deactivates the USDOT number; when the USDOT number is inactive or out of service while the MC authority still shows active, the output says plainly that the carrier is not cleared.",
 				inputSchema: {
 					dot_number: z.string().describe("USDOT number of the carrier (required)."),
 					mc_number: z
@@ -1055,7 +1082,7 @@ export class MyMCP extends McpAgent {
 					return textResult(lines.join("\n"));
 				};
 
-				// --- Live FMCSA status (QCMobile + the hub's Motus mirror; never the census tables) ---
+				// --- Live FMCSA status (QCMobile + the Motus registry; never the census tables) ---
 				const live = await readLiveFmcsa(env, dot_number);
 				if (live.kind === "unavailable") return await serveFromCache();
 				if (live.kind === "not_found") return errorResult(`No FMCSA carrier record found for DOT ${dot_number}.`);
@@ -1081,9 +1108,9 @@ export class MyMCP extends McpAgent {
 					`USDOT Operating Status: ${live.usdot}`,
 					`For-hire Operating Authority (MC): ${live.authority.label}`,
 					...(live.notCleared ? [live.notCleared] : []),
-					`Authority Detail (A active, I inactive, N none): ${live.authority.detail}`,
-					`Motus Registry (separate source, not used for the status above): ${live.motus}`,
-					...(live.authority.disagreement ? [`Source Note: ${live.authority.disagreement}`] : []),
+					`Authority Detail (A active, I inactive, N none or pending): ${live.authority.detail}`,
+					`Source: ${live.source}`,
+					...(live.legacy ? [live.legacy] : []),
 					`Out-of-Service Status: ${live.oos}`,
 					// Risk score: lower = safer (e.g. 15.4 is lower-risk than 23).
 					`TEA Risk Score (lower = safer): ${teaScore}`,
@@ -1160,7 +1187,7 @@ export class MyMCP extends McpAgent {
 			"new_entrant_workup",
 			{
 				description:
-					"Run a new-entrant fitness workup on a carrier by DOT number. Returns a review level (HIGH / ELEVATED / ROUTINE) with the reasons, the entity profile (registration date and age, officers, contact details), chameleon signals, insurance in force and lapses, crashes, roadside activity, authority actions (revocation notices, which were withdrawn, completed revocations), sanctions and exclusion screening, and the carriers linked one hop out (shared trucks, phone, email, address, officer or insurance policy). Authority status, MC number and out-of-service orders come from lookup_carrier (live FMCSA QCMobile). Designed for federal investigators and FMCSA compliance reviews.",
+					"Run a new-entrant fitness workup on a carrier by DOT number. Returns a review level (HIGH / ELEVATED / ROUTINE) with the reasons, the entity profile (registration date and age, officers, contact details), chameleon signals, insurance in force and lapses, crashes, roadside activity, authority actions (revocation notices, which were withdrawn, completed revocations), sanctions and exclusion screening, and the carriers linked one hop out (shared trucks, phone, email, address, officer or insurance policy). Authority status, MC number and out-of-service orders come from lookup_carrier (FMCSA's Motus registry for MC authority, live FMCSA QCMobile for the USDOT number and out-of-service orders). Designed for federal investigators and FMCSA compliance reviews.",
 				inputSchema: {
 					dot_number: z.string().describe("USDOT number of the carrier (required)."),
 				},
