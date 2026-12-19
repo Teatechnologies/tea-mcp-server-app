@@ -11,6 +11,9 @@ import {
 	fmt,
 	prettyKey,
 	renderAlerts,
+	renderCorpMatches,
+	groupSecHits,
+	type SecFiler,
 	renderCarrierNetwork,
 	renderNetworkSearch,
 	renderOfficerNetwork,
@@ -641,6 +644,8 @@ interface CorpMatch {
 	officers: string[];
 	source_url: string;
 	retrieved_at: string;
+	/** Set for SEC filers: one entry per filer, summed from the filings the search returned. */
+	sec?: SecFiler;
 }
 
 interface CorpRegistryOutcome {
@@ -795,25 +800,23 @@ const CORP_SOURCES: CorpSource[] = [
 			} | null;
 			const hits = body?.hits?.hits ?? [];
 			const now = new Date().toISOString();
-			return hits.slice(0, CORP_MAX_MATCHES_PER_SOURCE).map((h) => {
-				const src = h._source ?? {};
-				const displayNames = Array.isArray(src.display_names)
-					? (src.display_names as string[])
-					: [];
-				return {
-					entity_name: displayNames[0] ?? pickField(src, ["display_names"]),
-					jurisdiction: "US (SEC)",
-					status: "SEC filer",
-					formation_date: pickField(src, ["file_date"]),
-					registered_agent: "",
-					principal_address: "",
-					officers: displayNames.slice(1),
-					source_url: `https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&company=${encodeURIComponent(
-						name,
-					)}&type=&dateb=&owner=include&count=40`,
-					retrieved_at: now,
-				};
-			});
+			// The search returns one hit per filing. Group them by filer so a company is listed once. A filing
+			// date is not a formation date, and the other names on a filing are co-filers, not officers.
+			const filers = groupSecHits(hits.map((h) => h._source ?? {}), CORP_MAX_MATCHES_PER_SOURCE);
+			return filers.map((s) => ({
+				entity_name: s.name,
+				jurisdiction: "US (SEC)",
+				status: "SEC filer",
+				formation_date: "",
+				registered_agent: "",
+				principal_address: "",
+				officers: [],
+				source_url: s.cik
+					? `https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&CIK=${encodeURIComponent(s.cik)}&type=&dateb=&owner=include&count=40`
+					: `https://www.sec.gov/cgi-bin/browse-edgar?action=getcompany&company=${encodeURIComponent(name)}&type=&dateb=&owner=include&count=40`,
+				retrieved_at: now,
+				sec: s,
+			}));
 		},
 	},
 ];
@@ -843,8 +846,8 @@ async function corporateRegistrySearchCore(
 	const normName =
 		search_type === "officer" ? normalizeOfficerName(name) : normalizeCompanyName(name);
 	const stateKey = (state ?? "ALL").toUpperCase();
-	// v2: v1 entries hold the removed stubs' "pending" text in sources_failed.
-	const cacheKey = `corp:v2:${search_type}:${stateKey}:${normName}`;
+	// v3: v2 entries hold SEC results as one row per filing; v1 held the removed stubs' "pending" text.
+	const cacheKey = `corp:v3:${search_type}:${stateKey}:${normName}`;
 
 	// Cache read (KV binding is optional so the tool works before it is created).
 	const cache = env.CORP_REGISTRY_CACHE;
@@ -947,7 +950,7 @@ export class MyMCP extends McpAgent {
 			"lookup_carrier",
 			{
 				description:
-					"Look up a motor carrier's live FMCSA identity from the QCMobile API: USDOT operating status (active/inactive and any out-of-service order), for-hire operating authority (MC: active, inactive/suspended/revoked, pending, broker only, or none), and MC/docket numbers, plus the TEA risk score (lower = safer) and risk tier. The USDOT status and out-of-service orders come from QCMobile. MC authority comes from FMCSA's Motus registry, the system of record since FMCSA's May 14, 2026 migration, wherever Motus has a record of that kind (carrier or broker); otherwise from QCMobile's legacy record, which stopped updating on May 14, 2026 and is labeled as such. The output names the source and shows the legacy value when it differs. These are two different answers: a carrier can keep an active USDOT number after its for-hire authority is revoked, and FMCSA leaves an MC authority showing active for weeks after it deactivates the USDOT number; when the USDOT number is inactive or out of service while the MC authority still shows active, the output says plainly that the carrier is not cleared.",
+					"Look up a motor carrier's live FMCSA identity from the QCMobile API: USDOT operating status (active/inactive and any out-of-service order), for-hire operating authority (MC: active, inactive/suspended/revoked, pending, broker only, or none), and MC/docket numbers, plus the TEA vetting score (0 to 100, lower is safer) and risk tier. The USDOT status and out-of-service orders come from QCMobile. MC authority comes from FMCSA's Motus registry, the system of record since FMCSA's May 14, 2026 migration, wherever Motus has a record of that kind (carrier or broker); otherwise from QCMobile's legacy record, which stopped updating on May 14, 2026 and is labeled as such. The output names the source and shows the legacy value when it differs. These are two different answers: a carrier can keep an active USDOT number after its for-hire authority is revoked, and FMCSA leaves an MC authority showing active for weeks after it deactivates the USDOT number; when the USDOT number is inactive or out of service while the MC authority still shows active, the output says plainly that the carrier is not cleared.",
 				inputSchema: {
 					dot_number: z.string().describe("USDOT number of the carrier (required)."),
 					mc_number: z
@@ -1012,7 +1015,7 @@ export class MyMCP extends McpAgent {
 					...(live.legacy ? [live.legacy] : []),
 					`Out-of-Service Status: ${live.oos}`,
 					// Risk score: lower = safer (e.g. 15.4 is lower-risk than 23).
-					`TEA Risk Score (lower = safer): ${teaScore}`,
+					`Vetting Score (0 to 100, lower is safer): ${teaScore}`,
 					`Risk Tier: ${riskTier}`,
 				].join("\n");
 
@@ -1028,7 +1031,7 @@ export class MyMCP extends McpAgent {
 			"carrier_vetting_scorecard",
 			{
 				description:
-					"Return the full TEA carrier vetting scorecard for a DOT number: overall TEA score and risk tier, a Safety section (inspections, violations and crashes, counted for the last 24 months and for all records on file), and a Flags section.",
+					"Return the full TEA carrier vetting scorecard for a DOT number: the vetting score (0 to 100, lower is safer) and risk tier, a Safety section (inspections, violations and crashes, counted for the last 24 months and for all records on file), and a Flags section.",
 				inputSchema: {
 					dot_number: z.string().describe("USDOT number of the carrier (required)."),
 				},
@@ -1053,7 +1056,7 @@ export class MyMCP extends McpAgent {
 					`USDOT Status (census; for live MC authority run lookup_carrier): ${fmt(payload.status)}`,
 					`Officer: ${fmt(payload.officer)}`,
 					"",
-					`Overall TEA Score: ${fmt(payload.tea_score)}`,
+					`Vetting Score (0 to 100, lower is safer): ${fmt(payload.tea_score)}`,
 					`Risk Tier: ${fmt(payload.risk_tier)}`,
 					"",
 					...renderSafety(safety),
@@ -1777,8 +1780,8 @@ export class MyMCP extends McpAgent {
 				} catch (e) {
 					teaScore = `Unavailable (${(e as Error).message})`;
 				}
-				md.push("## TEA Score");
-				md.push(`- TEA Risk Score (lower = safer): ${teaScore}`, `- Risk Tier: ${riskTier}`, "");
+				md.push("## Vetting Score");
+				md.push(`- Vetting Score (0 to 100, lower is safer): ${teaScore}`, `- Risk Tier: ${riskTier}`, "");
 
 				// Network summary - per-step status + array counts.
 				md.push("## Network Summary");
@@ -1821,7 +1824,7 @@ export class MyMCP extends McpAgent {
 							);
 						} else {
 							md.push(`- ${outcome.matches.length} match(es):`);
-							md.push(...renderValue(outcome.matches, "  "));
+							md.push(...renderCorpMatches(outcome.matches, "  "));
 							if (outcome.sources_failed.length) {
 								md.push(`- Did not answer: ${outcome.sources_failed.join(", ")}`);
 							}
@@ -1930,7 +1933,7 @@ export class MyMCP extends McpAgent {
 			"corporate_registry_search",
 			{
 				description:
-					"Search free official public corporate registries for a company or officer name: the Colorado and New York state business registries (company names) and SEC EDGAR full-text search (federal filings; company and officer names). No other state registry is covered, and the output says so when another state is asked for. Results are cached for 30 days. If a source does not answer it is named and the rest still come back.",
+					"Search free official public corporate registries for a company or officer name: the Colorado and New York state business registries (company names) and SEC EDGAR full-text search (federal filings; company and officer names; one entry per SEC filer, with how many filings mention the name). No other state registry is covered, and the output says so when another state is asked for. Results are cached for 30 days. If a source does not answer it is named and the rest still come back.",
 				inputSchema: {
 					name: z.string().describe("Company or officer name to search for (required)."),
 					state: z
@@ -1974,20 +1977,9 @@ export class MyMCP extends McpAgent {
 				if (outcome.matches.length === 0) {
 					lines.push("No matches found in the sources that responded.");
 				} else {
-					outcome.matches.forEach((m, i) => {
-						lines.push(`[${i + 1}] ${m.entity_name || "(unnamed entity)"}`);
-						lines.push(`    Jurisdiction: ${fmt(m.jurisdiction)}`);
-						lines.push(`    Status: ${fmt(m.status)}`);
-						lines.push(`    Formation Date: ${fmt(m.formation_date)}`);
-						lines.push(`    Registered Agent: ${fmt(m.registered_agent)}`);
-						lines.push(`    Principal Address: ${fmt(m.principal_address)}`);
-						lines.push(
-							`    Officers: ${m.officers.length ? m.officers.join("; ") : "N/A"}`,
-						);
-						lines.push(`    Source: ${fmt(m.source_url)}`);
-						lines.push(`    Retrieved At: ${fmt(m.retrieved_at)}`);
-						lines.push("");
-					});
+					const retrieved = String(outcome.matches[0]?.retrieved_at ?? "").slice(0, 10);
+					if (retrieved) lines.push(`Retrieved: ${retrieved}`, "");
+					lines.push(...renderCorpMatches(outcome.matches));
 				}
 
 				return textResult(lines.join("\n"));
@@ -2107,9 +2099,17 @@ export class MyMCP extends McpAgent {
 						.default(7)
 						.describe("Look-back window in days (default 7, max 90)."),
 					type: z.enum(ALERT_TYPES).optional().describe("Optional alert type to filter on."),
+					limit: z
+						.number()
+						.int()
+						.min(1)
+						.max(50)
+						.optional()
+						.default(15)
+						.describe("How many carriers to list, highest feed score first (default 15, max 50)."),
 				},
 			},
-			async ({ days, type }) => {
+			async ({ days, type, limit }) => {
 				const env = this.env as Cloudflare.Env;
 				const params: Record<string, unknown> = { p_days: days };
 				if (type !== undefined) params.p_type = type;
@@ -2123,7 +2123,7 @@ export class MyMCP extends McpAgent {
 					`Recent Alerts — last ${days} day(s)${type ? `, type: ${type}` : ""}`,
 					"",
 				];
-				lines.push(...renderAlerts(data));
+				lines.push(...renderAlerts(data, { top: limit }));
 				return textResult(lines.join("\n"));
 			},
 		);
