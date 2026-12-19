@@ -4,6 +4,24 @@ import { z } from "zod";
 import OAuthProvider, { type OAuthHelpers } from "@cloudflare/workers-oauth-provider";
 import { handleAuthorize } from "./sso";
 import { parseMotusStatus, summarizeLiveStatus, type LiveStatus, type MotusStatus } from "./fmcsa-status";
+import {
+	ALERT_TYPES,
+	GATEWAY_ROW_LIMIT,
+	asRows,
+	fmt,
+	prettyKey,
+	renderAlerts,
+	renderCarrierNetwork,
+	renderNetworkSearch,
+	renderOfficerNetwork,
+	renderSafety,
+	renderSanctions,
+	renderSignals,
+	renderTimeline,
+	renderValue,
+	renderVinDetail,
+	type Row,
+} from "./format";
 
 // ---------------------------------------------------------------------------
 // Configuration constants — easy to correct in one place.
@@ -34,7 +52,10 @@ const RPC_VIN_TRANSITIONS = "get_vin_transitions";
 const RPC_CARRIER_VIN_DETAIL = "get_carrier_vin_detail";
 const RPC_ADDRESS_NETWORK = "get_address_network";
 const RPC_REINCARNATION_NETWORK = "get_reincarnation_network";
-const RPC_CARRIER_EVENT_TIMELINE = "get_carrier_event_timeline";
+// 2026-12-19: the timeline is built from the records themselves (authority history, revocations, insurance filings,
+// crashes, out-of-service inspections and orders, registration changes). get_carrier_event_timeline read
+// carrier_event_stream, which holds 291 carriers in all, so it answered "(none)" for nearly everyone.
+const RPC_CARRIER_EVENT_TIMELINE = "mcp_carrier_timeline";
 const RPC_CHAMELEON_RISK = "score_chameleon_risk";
 const RPC_NETWORK_SEARCH = "network_builder_search";
 const RPC_CARRIERS_BY_PHONE = "get_carriers_by_phone";
@@ -197,109 +218,7 @@ function requireSecret(value: string | undefined, name: string): string {
 	return value;
 }
 
-/** Format a possibly-missing value for display. */
-function fmt(value: unknown): string {
-	if (value === undefined || value === null || value === "") return "N/A";
-	if (typeof value === "boolean") return value ? "Yes" : "No";
-	return String(value);
-}
-
-/** Turn a snake_case / kebab-case key into a readable Title Case label. */
-function prettyKey(key: string): string {
-	return key.replace(/[_-]+/g, " ").replace(/\b\w/g, (c) => c.toUpperCase());
-}
-
-/**
- * Recursively render an arbitrary JSON value into readable, indented lines.
- * Used by new_entrant_workup, whose report shape varies; missing/empty values
- * fall back to the fmt() convention.
- */
-function renderValue(value: unknown, indent: string): string[] {
-	if (value === undefined || value === null || value === "") {
-		return [`${indent}N/A`];
-	}
-	if (Array.isArray(value)) {
-		if (value.length === 0) return [`${indent}(none)`];
-		const out: string[] = [];
-		value.forEach((item, i) => {
-			if (item && typeof item === "object") {
-				out.push(`${indent}- [${i + 1}]`);
-				out.push(...renderValue(item, `${indent}    `));
-			} else {
-				out.push(`${indent}- ${fmt(item)}`);
-			}
-		});
-		return out;
-	}
-	if (typeof value === "object") {
-		const out: string[] = [];
-		for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-			if (v && typeof v === "object") {
-				out.push(`${indent}${prettyKey(k)}:`);
-				out.push(...renderValue(v, `${indent}  `));
-			} else {
-				out.push(`${indent}${prettyKey(k)}: ${fmt(v)}`);
-			}
-		}
-		return out;
-	}
-	return [`${indent}${fmt(value)}`];
-}
-
-/** Chameleon score bands, matching the chameleon_master_index view over carrier_signals. */
-function chameleonTier(score: number): string {
-	if (score >= 75) return "CRITICAL";
-	if (score >= 50) return "HIGH";
-	if (score >= 25) return "MEDIUM";
-	return "LOW";
-}
-
-/**
- * Render the v2 signals row (carrier_signals_compute output) as the block every
- * chameleon-facing tool shares: one score, the flags behind it, the identity
- * and equipment facts, and where the operation went if a successor was found.
- * Equipment evidence is capped at 40 points server-side, so a carrier cannot
- * reach CRITICAL on shared trucks alone; the line says so when that is the case.
- */
-function renderSignals(sig: Record<string, unknown>, indent: string): string[] {
-	if (sig.known === false) return [`${indent}Not in the FMCSA census.`];
-	const n = (k: string) => Number(sig[k] ?? 0);
-	const b = (k: string) => sig[k] === true;
-	const score = n("chameleon_score");
-	const flags = Array.isArray(sig.signal_flags) ? (sig.signal_flags as unknown[]).map(String) : [];
-	const identityLinked =
-		b("officer_shared_revoked") || b("email_shared_revoked") || n("address_stack") >= 5 ||
-		n("phone_stack") >= 3 || b("transfer_flag") || n("same_session_clusters") > 0 || b("officer_changed") ||
-		n("links_officer") > 0 || n("links_address") > 0 || n("links_phone") > 0;
-	const equipmentOnly = !identityLinked && flags.some((f) => /^(VIN_|REINCARNATION|FLEET_INFLATED|GHOST_FLEET)/.test(f));
-
-	const out: string[] = [];
-	out.push(`${indent}Chameleon Score: ${score} (${chameleonTier(score)})`);
-	out.push(`${indent}Signal Flags: ${flags.length ? flags.join(", ") : "(none)"}`);
-	if (equipmentOnly) {
-		out.push(`${indent}Basis: equipment only (shared trucks/plates); no officer, address, phone or email link to another carrier. Equipment evidence is capped at 40 points.`);
-	}
-	out.push(`${indent}Officer Shared With: ${fmt(sig.officer_shared)} carrier(s)${b("officer_shared_revoked") ? " (one inactive/revoked)" : ""}`);
-	out.push(`${indent}Email Shared With: ${fmt(sig.email_stack)} carrier(s)${b("email_shared_revoked") ? " (one inactive/revoked)" : ""}`);
-	out.push(`${indent}Address Stack: ${fmt(sig.address_stack)} · Phone Stack: ${fmt(sig.phone_stack)}`);
-	// Stored links are census snapshots taken when the link was built; they can outlive the current record.
-	if (sig.links_officer !== undefined) {
-		out.push(`${indent}Stored Links (network table): officer ${n("links_officer")} · address ${n("links_address")} · phone ${n("links_phone")}${b("officer_changed") ? " — OFFICER CHANGED: the carrier moved away from an officer it shared with other carriers" : ""}`);
-	}
-	out.push(`${indent}VIN Crossover (24m, power units): ${n("vin_crossover_24m")} carrier(s)${b("vin_crossover_revoked") ? ", at least one inactive" : ""}${sig.vin_trailer_dots_24m !== undefined ? ` · Trailer/chassis sharing: ${n("vin_trailer_dots_24m")} carrier(s), not scored` : ""} · VIN Clone Tier: ${fmt(sig.vin_clone_tier)}`);
-	out.push(`${indent}Dead-Carrier Equipment Resurfacing Here: ${n("reincarnation_alerts")}${sig.reincarnation_from_dot ? ` (latest from DOT ${fmt(sig.reincarnation_from_dot)})` : ""}`);
-	out.push(`${indent}Fleet: ${fmt(sig.fleet_vins)} power-unit VINs in 24m vs ${fmt(sig.fleet_declared)} declared (ratio ${fmt(sig.fleet_ratio)})${b("fleet_inflated") ? " — INFLATED" : ""}`);
-	if (sig.inspections_24m !== undefined) {
-		out.push(`${indent}Temp / Applied-For Tags: ${n("temp_tag_insp_24m")} of ${n("inspections_24m")} inspections in 24m${b("paper_tags") ? " — PAPER_TAGS (interstate, on paper past new-entrant age)" : ""}`);
-	}
-	out.push(`${indent}Prior Revocation: ${fmt(sig.prior_revocation)} · Sanctions: ${fmt(sig.sanctions_hit)}${sig.sanctions_sources ? ` (${fmt(sig.sanctions_sources)})` : ""}`);
-	out.push(`${indent}Insurance Cancel Notices (30d): ${n("insurance_cancel_30d")} · Revocation Notices (90d): ${n("revoke_notice_90d")}`);
-	out.push(`${indent}TEA Vetting Score: ${fmt(sig.tea_score)} (${fmt(sig.tea_tier)})`);
-	if (sig.successor_summary) {
-		out.push(`${indent}${String(sig.successor_strength).toUpperCase() === "STRONG" ? "Likely" : "Possible"} Successor: ${fmt(sig.successor_summary)}`);
-	}
-	return out;
-}
+// Value formatting and the per-tool renderers live in format.ts (pure functions, covered by `npm test`).
 
 /**
  * Call a TEA Supabase Edge Function for a DOT number (Bearer API-key auth) and
@@ -695,12 +614,11 @@ function summarizeArrays(value: unknown): string[] {
 // corporate_registry_search (the standalone MCP tool) and the orchestrator's
 // per-officer corporate enrichment both go through this one function. It queries
 // only FREE official public corporate registries (no OpenCorporates / paid API):
-//   - Free official JSON APIs: Colorado (Socrata), New York (Socrata), plus a
-//     best-effort Washington SoS adapter.
+//   - Free official JSON APIs: Colorado (Socrata) and New York (Socrata), company names.
 //   - Federal: SEC EDGAR full-text search API (officer + company names).
-//   - Public state search PAGES (VA/FL/TX/CA/IL/NJ/GA) are declared as adapters
-//     but scaffolded: each reports to sources_failed until its portal-specific
-//     server-side parsing is wired, so we never fabricate matches.
+// Only sources that are built are listed. Washington and the state search pages (VA/FL/TX/CA/IL/NJ/GA) were
+// stubs whose "pending" text reached the tool output; they are gone until one is really built. A state with no
+// source here is reported as not covered, in plain words.
 // Results are cached in the CORP_REGISTRY_CACHE KV namespace (30-day TTL) keyed
 // on normalized name + state. External requests are throttled to <= 1/second.
 // ---------------------------------------------------------------------------
@@ -864,18 +782,6 @@ const CORP_SOURCES: CorpSource[] = [
 			}));
 		},
 	},
-	// --- Washington SoS: best-effort; CCFS has no stable free JSON API yet ---
-	{
-		id: "WA SoS (CCFS)",
-		states: ["WA", "WASHINGTON"],
-		freeApi: true,
-		supports: ["company"],
-		run: async () => {
-			throw new Error(
-				"WA CCFS public API contract not yet wired (session-based search); pending.",
-			);
-		},
-	},
 	// --- Federal: SEC EDGAR full-text search API (free) ---
 	{
 		id: "SEC EDGAR full-text search",
@@ -910,26 +816,17 @@ const CORP_SOURCES: CorpSource[] = [
 			});
 		},
 	},
-	// --- Public state search PAGES: scaffolded (server-side parsing pending) ---
-	...(
-		[
-			["VA SCC CIS", ["VA", "VIRGINIA"]],
-			["FL Sunbiz", ["FL", "FLORIDA"]],
-			["TX SOSDirect", ["TX", "TEXAS"]],
-			["CA bizfile", ["CA", "CALIFORNIA"]],
-			["IL SoS", ["IL", "ILLINOIS"]],
-			["NJ DoR", ["NJ", "NEW JERSEY"]],
-			["GA SoS", ["GA", "GEORGIA"]],
-		] as Array<[string, string[]]>
-	).map(([id, states]) => ({
-		id,
-		states,
-		supports: ["company", "officer"] as Array<"company" | "officer">,
-		run: async () => {
-			throw new Error(`${id} public search page requires server-side HTML parsing; pending.`);
-		},
-	})),
 ];
+
+/** The states whose business registry this tool can search, for the plain "not covered" line. */
+const CORP_STATES_COVERED = "Colorado and New York";
+
+/** Whether a state the caller named has a registry source here (true when no state was named). */
+function corpStateCovered(state: string | undefined): boolean {
+	const st = state?.trim().toUpperCase();
+	if (!st) return true;
+	return CORP_SOURCES.some((s) => s.states.includes(st));
+}
 
 /**
  * Search free official public corporate registries. Reuses a KV cache when the
@@ -946,7 +843,8 @@ async function corporateRegistrySearchCore(
 	const normName =
 		search_type === "officer" ? normalizeOfficerName(name) : normalizeCompanyName(name);
 	const stateKey = (state ?? "ALL").toUpperCase();
-	const cacheKey = `corp:v1:${search_type}:${stateKey}:${normName}`;
+	// v2: v1 entries hold the removed stubs' "pending" text in sources_failed.
+	const cacheKey = `corp:v2:${search_type}:${stateKey}:${normName}`;
 
 	// Cache read (KV binding is optional so the tool works before it is created).
 	const cache = env.CORP_REGISTRY_CACHE;
@@ -983,8 +881,9 @@ async function corporateRegistrySearchCore(
 			const found = await source.run({ name, state, search_type });
 			sourcesChecked.push(source.id);
 			matches.push(...found);
-		} catch (e) {
-			sourcesFailed.push(`${source.id}: ${(e as Error).message}`);
+		} catch {
+			// Only the source's name goes out: the error text is internal (HTTP bodies, parser messages).
+			sourcesFailed.push(source.id);
 		}
 	}
 
@@ -1129,7 +1028,7 @@ export class MyMCP extends McpAgent {
 			"carrier_vetting_scorecard",
 			{
 				description:
-					"Return the full TEA carrier vetting scorecard for a DOT number: overall TEA score and risk tier, a Safety section, and a Flags section.",
+					"Return the full TEA carrier vetting scorecard for a DOT number: overall TEA score and risk tier, a Safety section (inspections, violations and crashes, counted for the last 24 months and for all records on file), and a Flags section.",
 				inputSchema: {
 					dot_number: z.string().describe("USDOT number of the carrier (required)."),
 				},
@@ -1157,12 +1056,7 @@ export class MyMCP extends McpAgent {
 					`Overall TEA Score: ${fmt(payload.tea_score)}`,
 					`Risk Tier: ${fmt(payload.risk_tier)}`,
 					"",
-					"Safety:",
-					`  Total Inspections: ${fmt(safety.total_inspections)}`,
-					`  Total Violations: ${fmt(safety.total_violations)}`,
-					`  Total Out-of-Service: ${fmt(safety.total_oos)}`,
-					`  Crash Count: ${fmt(safety.crash_count)}`,
-					`  Recordable Crash Rate: ${fmt(safety.recordable_crash_rate)}`,
+					...renderSafety(safety),
 					"",
 					"Flags:",
 					`  ELD Connection: ${fmt(flags.eld_connection)}`,
@@ -1233,7 +1127,7 @@ export class MyMCP extends McpAgent {
 			"carrier_network",
 			{
 				description:
-					"Find carriers connected to a DOT through shared officers, addresses, phones, or VINs — surfaces network and chameleon relationships.",
+					"Carriers linked to a DOT by a shared truck or trailer (VIN), plate, phone, email, address, same-day registration or officer name. Returns a count by kind of link and the 25 strongest links, with a count of the rest. A match on an officer name and nothing else is labelled a name match, not a link. These are indicators to check, not findings.",
 				inputSchema: {
 					dot_number: z.string().describe("USDOT number of the carrier (required)."),
 				},
@@ -1248,8 +1142,18 @@ export class MyMCP extends McpAgent {
 				} catch (e) {
 					return errorResult((e as Error).message);
 				}
+				// Past the gateway's row limit the rows are not the whole network; the full count comes from the database.
+				let totals: Row | null = null;
+				if (asRows(data).length >= GATEWAY_ROW_LIMIT) {
+					try {
+						const legacy = (await callGateway(env, RPC_CHAMELEON_RISK, { seed_dot: dot_number })) as unknown;
+						totals = ((Array.isArray(legacy) ? legacy[0] : legacy) ?? null) as Row | null;
+					} catch {
+						// The count line is optional.
+					}
+				}
 				const lines: string[] = [`Carrier Network — DOT ${dot_number}`, ""];
-				lines.push(...renderValue(data, ""));
+				lines.push(...renderCarrierNetwork(data, { dot: dot_number, totals }));
 				return textResult(lines.join("\n"));
 			},
 		);
@@ -1262,7 +1166,7 @@ export class MyMCP extends McpAgent {
 			"officer_network",
 			{
 				description:
-					"Find all carriers tied to a company officer by name across the FMCSA universe.",
+					"Carriers that list the same officer name. Says how many carriers hold the name, which pairs of them also share a phone, email, address, truck or driver-training record, and which match on the name only. A shared name by itself is not a link: common names belong to many unrelated people.",
 				inputSchema: {
 					officer_name: z
 						.string()
@@ -1278,7 +1182,7 @@ export class MyMCP extends McpAgent {
 					return errorResult((e as Error).message);
 				}
 				const lines: string[] = [`Officer Network — ${officer_name}`, ""];
-				lines.push(...renderValue(data, ""));
+				lines.push(...renderOfficerNetwork(data, { name: officer_name }));
 				return textResult(lines.join("\n"));
 			},
 		);
@@ -1446,7 +1350,8 @@ export class MyMCP extends McpAgent {
 		this.server.registerTool(
 			"carrier_vin_detail",
 			{
-				description: "Every VIN and plate operated by a DOT with inspection counts.",
+				description:
+					"Every truck and trailer (VIN and plate) seen at a DOT's roadside inspections, with inspection counts and the first and last date seen, most-inspected first.",
 				inputSchema: {
 					dot_number: z.string().describe("USDOT number of the carrier (required)."),
 				},
@@ -1462,7 +1367,7 @@ export class MyMCP extends McpAgent {
 					return errorResult((e as Error).message);
 				}
 				const lines: string[] = [`Carrier VIN Detail — DOT ${dot_number}`, ""];
-				lines.push(...renderValue(data, ""));
+				lines.push(...renderVinDetail(data, { dot: String(parseInt(dot_number, 10)) }));
 				return textResult(lines.join("\n"));
 			},
 		);
@@ -1533,29 +1438,38 @@ export class MyMCP extends McpAgent {
 
 		// -------------------------------------------------------------------
 		// Tool 13 — carrier_event_timeline
-		// NOTE: this RPC takes the DOT as a BIGINT — pass a number, not a string.
+		// mcp_carrier_timeline takes the DOT as text and builds the history from the records themselves.
 		// -------------------------------------------------------------------
 		this.server.registerTool(
 			"carrier_event_timeline",
 			{
 				description:
-					"Chronological timeline of filings, crashes, OOS events, and enforcement for a carrier.",
+					"Dated history of a carrier from FMCSA records: USDOT registration, authority actions and revocation notices (with whether a notice was withdrawn), federal out-of-service orders, insurance filings and endings, reported crashes, roadside inspections that ended with an out-of-service violation, and registration changes. Every record is counted; the newest of each kind are listed. Current USDOT status and MC authority are separate answers and come from lookup_carrier.",
 				inputSchema: {
 					dot_number: z.string().describe("USDOT number of the carrier (required)."),
+					per_kind: z
+						.number()
+						.int()
+						.min(1)
+						.max(100)
+						.optional()
+						.default(25)
+						.describe("How many of the newest events of each kind to list (default 25, max 100). Every record is counted either way."),
 				},
 			},
-			async ({ dot_number }) => {
+			async ({ dot_number, per_kind }) => {
 				const env = this.env as Cloudflare.Env;
 				let data: Record<string, unknown>;
 				try {
 					data = await callGateway(env, RPC_CARRIER_EVENT_TIMELINE, {
-						p_dot: parseInt(dot_number, 10),
+						p_dot: String(parseInt(dot_number, 10)),
+						p_per_kind: per_kind,
 					});
 				} catch (e) {
 					return errorResult((e as Error).message);
 				}
-				const lines: string[] = [`Carrier Event Timeline — DOT ${dot_number}`, ""];
-				lines.push(...renderValue(data, ""));
+				const lines: string[] = [`Carrier Event Timeline — DOT ${dot_number}`];
+				lines.push(...renderTimeline(data));
 				return textResult(lines.join("\n"));
 			},
 		);
@@ -1567,7 +1481,7 @@ export class MyMCP extends McpAgent {
 			"chameleon_risk_score",
 			{
 				description:
-					"Chameleon score 0-100 with tier and the signal flags behind it — the same number the TEA wire and carrier profile show — plus identity/equipment facts, successor if found, and the top shared-VIN partner.",
+					"Chameleon score 0-100 with its band and the indicators behind it in plain words (the same number the TEA wire and carrier profile show), plus identity and equipment facts, a possibly related carrier if one was matched, and the top shared-VIN partner. Indicators are reasons to look, not findings. A large, long-registered fleet is marked ESTABLISHED FLEET with a note on how to read its score: such fleets trade and lease trucks all the time, so a high score there is expected.",
 				inputSchema: {
 					dot_number: z.string().describe("USDOT number of the carrier (required)."),
 				},
@@ -1575,29 +1489,28 @@ export class MyMCP extends McpAgent {
 			async ({ dot_number }) => {
 				const env = this.env as Cloudflare.Env;
 				const dot = String(parseInt(dot_number, 10));
-				let sig: Record<string, unknown>;
-				try {
-					sig = await callGateway(env, RPC_CARRIER_SIGNALS, { p_dot: dot });
-				} catch (e) {
-					return errorResult((e as Error).message);
-				}
-				const lines: string[] = [`Chameleon Risk Score — DOT ${dot_number}`, ""];
-				lines.push(...renderSignals(sig, ""));
+				// The old connection-count RPC still has two things the signals row does not: which carrier shares the
+				// most trucks, and the year an established fleet registered. Best-effort, never fatal.
+				const [sigRes, legacyRes] = await Promise.allSettled([
+					callGateway(env, RPC_CARRIER_SIGNALS, { p_dot: dot }),
+					callGateway(env, RPC_CHAMELEON_RISK, { seed_dot: dot }),
+				]);
+				if (sigRes.status === "rejected") return errorResult((sigRes.reason as Error).message);
+				const legacy = legacyRes.status === "fulfilled" ? (legacyRes.value as unknown) : null;
+				const row = ((Array.isArray(legacy) ? legacy[0] : legacy) ?? null) as Row | null;
+				const legacyNote =
+					row && Array.isArray(row.signals)
+						? (row.signals as unknown[]).map(String).find((s) => s.startsWith("ESTABLISHED FLEET"))
+						: undefined;
 
-				// The old connection-count RPC still has the one thing the signals row does
-				// not: which carrier shares the most trucks. Best-effort, never fatal.
-				try {
-					const legacy = await callGateway(env, RPC_CHAMELEON_RISK, { seed_dot: dot });
-					const row = Array.isArray(legacy) ? (legacy[0] as Record<string, unknown> | undefined) : legacy;
-					if (row && (row.highest_vin_partner_dot || row.unique_connected_carriers)) {
-						lines.push("");
-						lines.push(`Shared-VIN Network: ${fmt(row.total_vin_connections)} VIN links across ${fmt(row.unique_connected_carriers)} carrier(s)`);
-						if (row.highest_vin_partner_dot) {
-							lines.push(`Top Shared-VIN Partner: ${fmt(row.highest_vin_partner_name)} (DOT ${fmt(row.highest_vin_partner_dot)}) · ${fmt(row.highest_vin_count)} VINs`);
-						}
+				const lines: string[] = [`Chameleon Risk Score — DOT ${dot_number}`, ""];
+				lines.push(...renderSignals(sigRes.value, "", { legacyNote }));
+				if (row && (row.highest_vin_partner_dot || row.unique_connected_carriers)) {
+					lines.push("");
+					lines.push(`Shared-VIN Network: ${fmt(row.total_vin_connections)} VIN links across ${fmt(row.unique_connected_carriers)} carrier(s)`);
+					if (row.highest_vin_partner_dot) {
+						lines.push(`Top Shared-VIN Partner: ${fmt(row.highest_vin_partner_name)} (DOT ${fmt(row.highest_vin_partner_dot)}) · ${fmt(row.highest_vin_count)} VINs`);
 					}
-				} catch {
-					// Optional enrichment only.
 				}
 				return textResult(lines.join("\n"));
 			},
@@ -1610,7 +1523,7 @@ export class MyMCP extends McpAgent {
 			"network_search",
 			{
 				description:
-					"Find all carriers reachable from any seed — phone, email, address, officer name, or DOT — across multiple hops.",
+					"Find the carriers that hold a search value (phone, email, street address, officer name or USDOT number) and, with more hops, the carriers reachable through their identifiers. For an address give street, city and state (\"1559 UNITED ST MANTECA CA\"); a carrier whose street is spelled differently in the same city comes back as a close match. An officer-name match is a name match only.",
 				inputSchema: {
 					seed_value: z
 						.string()
@@ -1636,10 +1549,10 @@ export class MyMCP extends McpAgent {
 					return errorResult((e as Error).message);
 				}
 				const lines: string[] = [
-					`Network Search — "${seed_value}" (depth ${max_depth})`,
+					`Network Search — "${seed_value}" (${max_depth} hop${max_depth === 1 ? "" : "s"})`,
 					"",
 				];
-				lines.push(...renderValue(data, ""));
+				lines.push(...renderNetworkSearch(data));
 				return textResult(lines.join("\n"));
 			},
 		);
@@ -1724,7 +1637,7 @@ export class MyMCP extends McpAgent {
 			"generate_investigation_report",
 			{
 				description:
-					"Generate one consolidated carrier investigation report for a DOT number. Chains the existing tools server-side (investigate_dot -> officer_network -> address_network -> vin_network -> same_session_filings -> carrier_exposure_signals), and unless include_corporate is false, cross-references the top 5 discovered officers against free public corporate registries. Returns a single structured markdown report: carrier identity, TEA score, network summary, per-officer corporate entity matches, silent-transfer flags, and a findings section. Resilient to individual step failures.",
+					"Generate one consolidated carrier investigation report for a DOT number. Chains the existing tools server-side (investigate_dot -> officer_network -> address_network -> vin_network -> same_session_filings -> carrier_exposure_signals), and unless include_corporate is false, cross-references the top 5 discovered officers against free public corporate registries. Returns a single structured markdown report: carrier identity, TEA score, network summary, per-officer corporate entity matches, silent-transfer indicators, and a summary section. Resilient to individual step failures.",
 				inputSchema: {
 					dot_number: z.string().describe("USDOT number of the carrier (required)."),
 					include_corporate: z
@@ -1910,7 +1823,7 @@ export class MyMCP extends McpAgent {
 							md.push(`- ${outcome.matches.length} match(es):`);
 							md.push(...renderValue(outcome.matches, "  "));
 							if (outcome.sources_failed.length) {
-								md.push(`- Sources failed: ${outcome.sources_failed.join(", ")}`);
+								md.push(`- Did not answer: ${outcome.sources_failed.join(", ")}`);
 							}
 						}
 						md.push("");
@@ -1950,7 +1863,7 @@ export class MyMCP extends McpAgent {
 				md.push("");
 
 				// Findings - synthesis.
-				md.push("## Findings");
+				md.push("## Summary");
 				const okSteps = steps.filter((s) => s.ok).map((s) => s.title);
 				const failedSteps = steps.filter((s) => !s.ok);
 				md.push(`- Steps completed: ${okSteps.length}/${steps.length}.`);
@@ -1964,7 +1877,7 @@ export class MyMCP extends McpAgent {
 					).length;
 					const pending = corpResults.some((r) => !r.outcome.available);
 					md.push(
-						`- Corporate enrichment: ${withMatches} of ${corpResults.length} top officer(s) matched${pending ? " (some registries are not wired yet; see the per-officer notes)" : ""}.`,
+						`- Corporate enrichment: ${withMatches} of ${corpResults.length} top officer(s) matched${pending ? " (a registry did not answer; see the per-officer notes)" : ""}.`,
 					);
 				}
 				const activeFlags: string[] = [];
@@ -1987,7 +1900,11 @@ export class MyMCP extends McpAgent {
 						md.push(`_Step failed: ${s.error}_`, "");
 						continue;
 					}
-					const body = renderValue(s.data, "");
+					// The officer step gets the same summary as officer_network: name-only matches are not shown as links.
+					const body =
+						s.key === "officer_network" && primaryOfficer
+							? renderOfficerNetwork(s.data, { name: primaryOfficer })
+							: renderValue(s.data, "");
 					md.push(...body.slice(0, DETAIL_LINES));
 					if (body.length > DETAIL_LINES) {
 						md.push(`_… ${body.length - DETAIL_LINES} more lines not shown. Run ${s.key} on its own for the full result._`);
@@ -2002,11 +1919,10 @@ export class MyMCP extends McpAgent {
 		// -------------------------------------------------------------------
 		// Tool 19 — corporate_registry_search
 		// Searches FREE official public corporate registries only (no
-		// OpenCorporates / paid APIs): CO & NY Socrata APIs, a best-effort WA
-		// adapter, SEC EDGAR full-text search, and scaffolded state search-page
-		// adapters (VA/FL/TX/CA/IL/NJ/GA). Throttled to <= 1 request/second,
-		// cached in KV (30-day TTL), and returns partial results with
-		// sources_checked / sources_failed rather than failing the whole call.
+		// OpenCorporates / paid APIs): CO & NY Socrata APIs and SEC EDGAR
+		// full-text search. Throttled to <= 1 request/second, cached in KV
+		// (30-day TTL), and returns partial results (which sources were searched,
+		// which did not answer) rather than failing the whole call.
 		// Inherits the same access model as the other tools (no separate tier
 		// gate exists in this Worker).
 		// -------------------------------------------------------------------
@@ -2014,7 +1930,7 @@ export class MyMCP extends McpAgent {
 			"corporate_registry_search",
 			{
 				description:
-					"Search FREE official public corporate registries (no OpenCorporates or paid APIs) for a company or officer name. Sources: Colorado and New York official Socrata APIs, a best-effort Washington SoS adapter, SEC EDGAR full-text search (federal), and public state search pages (VA/FL/TX/CA/IL/NJ/GA, wired incrementally). Throttled to 1 request/second and cached 30 days. Returns partial results with sources_checked and sources_failed rather than failing if one portal is unavailable. Officer names are normalized to cross-reference with officer_network.",
+					"Search free official public corporate registries for a company or officer name: the Colorado and New York state business registries (company names) and SEC EDGAR full-text search (federal filings; company and officer names). No other state registry is covered, and the output says so when another state is asked for. Results are cached for 30 days. If a source does not answer it is named and the rest still come back.",
 				inputSchema: {
 					name: z.string().describe("Company or officer name to search for (required)."),
 					state: z
@@ -2045,8 +1961,14 @@ export class MyMCP extends McpAgent {
 					outcome.cached ? "(served from cache)" : "",
 					"",
 					`Matches: ${outcome.matches.length}`,
-					`Sources checked: ${outcome.sources_checked.join(", ") || "none"}`,
-					`Sources failed: ${outcome.sources_failed.join("; ") || "none"}`,
+					`Searched: ${outcome.sources_checked.join(", ") || "none"}`,
+					...(outcome.sources_failed.length ? [`Did not answer (try again later): ${outcome.sources_failed.join(", ")}`] : []),
+					...(corpStateCovered(state)
+						? []
+						: [`State registries this tool can search: ${CORP_STATES_COVERED}. "${state}" is not one of them, so no state registry was searched for it.`]),
+					...(search_type === "officer"
+						? ["Officer names are searched in SEC filings only; the state registries here are searched by company name."]
+						: []),
 					"",
 				];
 				if (outcome.matches.length === 0) {
@@ -2160,20 +2082,21 @@ export class MyMCP extends McpAgent {
 					return errorResult((e as Error).message);
 				}
 				const lines: string[] = [`Sanctions Screen — DOT ${dot_number}`, ""];
-				lines.push(...renderValue(data, ""));
+				lines.push(...renderSanctions(data));
 				return textResult(lines.join("\n"));
 			},
 		);
 
 		// -------------------------------------------------------------------
 		// Tool 23 — recent_alerts
-		// Recent TEA platform alerts feed (gateway RPC).
+		// The live TEA Feed (dd_feed_events), one row per carrier. The old alert tables stopped filling in 2026
+		// (ghost fleet in July, reincarnation in April, new authority never) and the watchlist type is gone.
 		// -------------------------------------------------------------------
 		this.server.registerTool(
 			"recent_alerts",
 			{
 				description:
-					"Recent TEA platform alerts: new-authority chameleon detections at registration, ghost-fleet flags, reincarnation matches, and watchlist hits. Machine-readable feed for downstream alerting.",
+					"Recent alerts from the live TEA Feed (FMCSA registration, authority, insurance, revocation and crash records, refreshed every 15 minutes), one row per carrier. Types: new_authority, revocation, insurance_cancellation, authority_change, crash, registration_change, reincarnation (equipment from an inactive carrier seen under another carrier) and ghost_fleet. With no type: the highest-scored carriers in the window. Scores and indicators are leads to check, not findings.",
 				inputSchema: {
 					days: z
 						.number()
@@ -2183,10 +2106,7 @@ export class MyMCP extends McpAgent {
 						.optional()
 						.default(7)
 						.describe("Look-back window in days (default 7, max 90)."),
-					type: z
-						.enum(["new_authority", "ghost_fleet", "reincarnation", "watchlist"])
-						.optional()
-						.describe("Optional alert type to filter on."),
+					type: z.enum(ALERT_TYPES).optional().describe("Optional alert type to filter on."),
 				},
 			},
 			async ({ days, type }) => {
@@ -2203,7 +2123,7 @@ export class MyMCP extends McpAgent {
 					`Recent Alerts — last ${days} day(s)${type ? `, type: ${type}` : ""}`,
 					"",
 				];
-				lines.push(...renderValue(data, ""));
+				lines.push(...renderAlerts(data));
 				return textResult(lines.join("\n"));
 			},
 		);
@@ -2263,7 +2183,7 @@ export class MyMCP extends McpAgent {
 				for (const b of list) {
 					lines.push(`${fmt(b.name)} — board_id ${fmt(b.board_id)}`);
 					lines.push(`    Lane: ${fmt(b.lane_origin)} → ${fmt(b.lane_dest)} · Equipment: ${fmt(b.equipment)} · Score floor: ${fmt(b.score_floor)} · Cards: ${fmt(b.cards)}`);
-					lines.push(`    Stages: ${stageLine(b.stages)}`);
+					lines.push(`    Stages, as name (stage key): ${stageLine(b.stages)}`);
 					lines.push(`    Updated: ${fmt(b.updated_at)}`);
 				}
 				return textResult(lines.join("\n"));
@@ -2292,13 +2212,23 @@ export class MyMCP extends McpAgent {
 				if (!include_shelved) list = list.filter((c) => !c.shelved);
 				if (stage_key) list = list.filter((c) => c.stage_key === stage_key);
 				if (list.length === 0) return textResult("No cards match on this board.");
+				// Stage names for the headings (a card carries only its stage key). Best-effort: the key alone still works.
+				const stageNames = new Map<string, string>();
+				try {
+					const boards = (await boardCall(RPC_BOARD_LIST, {})) as unknown;
+					const board = asRows(boards).find((b) => String(b.board_id) === board_id);
+					for (const st of asRows(board?.stages)) stageNames.set(String(st.key), String(st.name ?? ""));
+				} catch {
+					// keys only
+				}
 				const lines: string[] = [`Cards on board ${board_id} (${list.length})`, ""];
 				let current = "";
 				for (const c of list) {
 					const stage = String(c.stage_key ?? "");
 					if (stage !== current) {
 						current = stage;
-						lines.push(`[${stage}]`);
+						const stageName = stageNames.get(stage);
+						lines.push(stageName ? `${stageName} (stage key: ${stage})` : `Stage key: ${stage}`);
 					}
 					const labels = Array.isArray(c.labels) && c.labels.length ? ` · labels: ${(c.labels as unknown[]).map(String).join(", ")}` : "";
 					const shelved = c.shelved ? " · SHELVED" : "";
