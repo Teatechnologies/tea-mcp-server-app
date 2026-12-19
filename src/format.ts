@@ -781,7 +781,7 @@ export const ALERT_TYPES = [
 ] as const;
 
 /** recent_alerts: one block per carrier, from the live TEA Feed. */
-export function renderAlerts(data: Row): string[] {
+export function renderAlerts(data: Row, opts: { top?: number } = {}): string[] {
 	const out: string[] = [];
 	if (data.error) {
 		const types = Array.isArray(data.types) ? (data.types as unknown[]).map(String) : [...ALERT_TYPES];
@@ -796,8 +796,17 @@ export function renderAlerts(data: Row): string[] {
 		out.push("No alerts in this window.");
 		return out;
 	}
-	out.push(`${plural(alerts.length, "carrier")} listed${data.more_available === true ? "; more matched than are shown, so narrow the type or the number of days to see the rest" : ""}.`);
-	alerts.forEach((a, i) => {
+	const top = Math.max(1, Math.min(Math.trunc(opts.top ?? 15) || 15, 50));
+	const shown = alerts.slice(0, top);
+	const narrow = data.more_available === true;
+	if (shown.length < alerts.length) {
+		out.push(
+			`Showing the top ${shown.length} of ${alerts.length} carriers returned, highest feed score first. Ask for a higher limit (up to 50) to see more${narrow ? "; more matched than the 50 returned, so narrow the type or the number of days to see the rest" : ""}.`,
+		);
+	} else {
+		out.push(`${plural(alerts.length, "carrier")} listed${narrow ? "; more matched than are shown, so narrow the type or the number of days to see the rest" : ""}.`);
+	}
+	shown.forEach((a, i) => {
 		const place = str(a.state).toUpperCase();
 		const who = `${str(a.name) || "(no name on file)"} (DOT ${str(a.dot)}${place ? `, ${place}` : ""}${a.docket ? `, ${str(a.docket)}` : ""})`;
 		out.push("");
@@ -812,6 +821,106 @@ export function renderAlerts(data: Row): string[] {
 		if (flags.length) out.push(`     Indicators: ${flags.join(", ")}`);
 		if (a.established_fleet === true) out.push(`     ${establishedFleetNote()}`);
 		if (a.possible_related_carrier) out.push(`     Possible related carrier (an indicator to check, not a finding): ${str(a.possible_related_carrier)}`);
+	});
+	return out;
+}
+
+// ---------------------------------------------------------------------------
+// corporate_registry_search
+// ---------------------------------------------------------------------------
+
+/** One SEC filer, summed up from the filings a full-text search returned. */
+export interface SecFiler {
+	name: string;
+	cik: string;
+	filings: number;
+	first_filed: string;
+	last_filed: string;
+	forms: string[];
+	location: string;
+	inc_state: string;
+	filed_with: string[];
+}
+
+const firstOf = (v: unknown): string => (Array.isArray(v) ? str(v[0]) : str(v));
+const tidy = (s: string): string => s.split(" ").filter(Boolean).join(" ");
+
+/**
+ * SEC full-text search returns one hit per filing, so a company with many filings came back as the same
+ * company over and over. This groups the hits by filer (CIK): one entry per filer, with how many of the
+ * returned filings are theirs, the date range and the form types. Most filings first.
+ */
+export function groupSecHits(hits: Row[], max = 10): SecFiler[] {
+	const groups = new Map<string, SecFiler & { formSet: Set<string>; withSet: Set<string> }>();
+	for (const h of hits) {
+		const names = Array.isArray(h.display_names) ? (h.display_names as unknown[]).map((n) => tidy(str(n))).filter(Boolean) : [];
+		const cik = firstOf(h.ciks);
+		const name = names[0] ?? "";
+		const key = cik || name;
+		if (!key) continue;
+		let g = groups.get(key);
+		if (!g) {
+			g = { name, cik, filings: 0, first_filed: "", last_filed: "", forms: [], location: "", inc_state: "", filed_with: [], formSet: new Set(), withSet: new Set() };
+			groups.set(key, g);
+		}
+		g.filings += 1;
+		const filed = str(h.file_date);
+		if (filed) {
+			if (!g.first_filed || filed < g.first_filed) g.first_filed = filed;
+			if (!g.last_filed || filed > g.last_filed) g.last_filed = filed;
+		}
+		const form = firstOf(h.root_forms) || str(h.form);
+		if (form) g.formSet.add(form);
+		if (!g.location) g.location = firstOf(h.biz_locations);
+		if (!g.inc_state) g.inc_state = firstOf(h.inc_states);
+		for (const other of names.slice(1)) g.withSet.add(other);
+	}
+	return [...groups.values()]
+		.sort((a, b) => b.filings - a.filings || a.name.localeCompare(b.name))
+		.slice(0, max)
+		.map(({ formSet, withSet, ...g }) => ({ ...g, forms: [...formSet].sort().slice(0, 8), filed_with: [...withSet].sort().slice(0, 5) }));
+}
+
+/** A registry match as the Worker holds it. `sec` is set for SEC filers, which have no registry fields. */
+export interface CorpMatchLike {
+	entity_name: string;
+	jurisdiction: string;
+	status: string;
+	formation_date: string;
+	registered_agent: string;
+	principal_address: string;
+	officers: string[];
+	source_url: string;
+	retrieved_at: string;
+	sec?: SecFiler;
+}
+
+/** corporate_registry_search: one block per company. Lines with nothing on file are left out. */
+export function renderCorpMatches(matches: CorpMatchLike[], indent = ""): string[] {
+	const out: string[] = [];
+	matches.forEach((m, i) => {
+		out.push(`${indent}[${i + 1}] ${m.entity_name || "(unnamed entity)"}`);
+		const line = (label: string, value: string) => {
+			if (value) out.push(`${indent}    ${label}: ${value}`);
+		};
+		if (m.sec) {
+			const s = m.sec;
+			const range = s.first_filed && s.last_filed && s.first_filed !== s.last_filed ? `, filed ${s.first_filed} to ${s.last_filed}` : s.first_filed ? `, filed ${s.first_filed}` : "";
+			const forms = s.forms.length ? ` (forms: ${s.forms.join(", ")})` : "";
+			out.push(`${indent}    SEC filer: ${plural(s.filings, "filing")} in this search ${s.filings === 1 ? "mentions" : "mention"} the name${range}${forms}`);
+			line("Business location", s.location);
+			line("Incorporated in", s.inc_state);
+			line("Other filers named on those filings", s.filed_with.join("; "));
+		} else {
+			line("Jurisdiction", m.jurisdiction);
+			line("Status", m.status);
+			line("Formation date", m.formation_date);
+			line("Registered agent", m.registered_agent);
+			line("Principal address", m.principal_address);
+			line("Officers", m.officers.join("; "));
+		}
+		line("Source", m.source_url);
+		out.push("");
 	});
 	return out;
 }

@@ -323,3 +323,57 @@ test("internal column names do not reach the output", () => {
 	assert.match(out, /Composite Risk Score \(0-100\): 83/);
 	assert.match(out, /Matched By: USDOT number, then exact legal name/);
 });
+
+test("alerts list the top 15 by default and say how many more came back", async () => {
+	const alerts = Array.from({ length: 50 }, (_, i) => ({ date: "2026-12-18", alert: "Crash reported", dot: String(1000 + i), name: `CARRIER ${i + 1}`, state: "TX", feed_score: 100 - i, indicators: [] }));
+	const out = text(renderAlerts({ source: "TEA Feed", more_available: true, alerts }));
+	assert.match(out, /Showing the top 15 of 50 carriers returned, highest feed score first\. Ask for a higher limit \(up to 50\) to see more; more matched than the 50 returned/);
+	assert.match(out, /\n15\. 2026-12-18 {2}Crash reported: CARRIER 15 /);
+	assert.doesNotMatch(out, /\n16\. /);
+	const all = text(renderAlerts({ source: "TEA Feed", more_available: false, alerts }, { top: 50 }));
+	assert.match(all, /50 carriers listed\./);
+	assert.match(all, /\n50\. /);
+	assert.match(text(renderAlerts({ source: "TEA Feed", alerts }, { top: 3 })), /Showing the top 3 of 50 carriers returned, highest feed score first\. Ask for a higher limit \(up to 50\) to see more\./);
+});
+
+test("SEC hits are grouped into one entry per filer", async () => {
+	const { groupSecHits, renderCorpMatches } = await import("../src/format.ts");
+	const werner = { ciks: ["0000793074"], display_names: ["WERNER ENTERPRISES INC  (WERN)  (CIK 0000793074)"], biz_locations: ["Omaha, NE"], inc_states: ["NE"] };
+	const hits = [
+		{ ...werner, file_date: "2001-07-20", root_forms: ["8-K"] },
+		{ ...werner, file_date: "2001-04-19", root_forms: ["8-K"] },
+		{ ...werner, file_date: "2011-02-18", root_forms: ["10-K"] },
+		{ ciks: ["0000111111"], display_names: ["OTHER CO (CIK 0000111111)", "JANE DOE (CIK 0000222222)"], file_date: "2020-01-02", form: "4" },
+		{},
+	];
+	const filers = groupSecHits(hits);
+	assert.equal(filers.length, 2);
+	assert.deepEqual(filers[0], {
+		name: "WERNER ENTERPRISES INC (WERN) (CIK 0000793074)",
+		cik: "0000793074",
+		filings: 3,
+		first_filed: "2001-04-19",
+		last_filed: "2011-02-18",
+		forms: ["10-K", "8-K"],
+		location: "Omaha, NE",
+		inc_state: "NE",
+		filed_with: [],
+	});
+	assert.deepEqual(filers[1].filed_with, ["JANE DOE (CIK 0000222222)"]);
+	assert.equal(groupSecHits(hits, 1).length, 1);
+
+	const base = { jurisdiction: "US (SEC)", status: "SEC filer", formation_date: "", registered_agent: "", principal_address: "", officers: [], retrieved_at: "2026-12-19T00:00:00Z" };
+	const out = text(
+		renderCorpMatches([
+			{ ...base, entity_name: filers[0].name, source_url: "https://www.sec.gov/x", sec: filers[0] },
+			{ ...base, entity_name: filers[1].name, source_url: "https://www.sec.gov/y", sec: filers[1] },
+			{ entity_name: "ACME TRUCKING LLC", jurisdiction: "Colorado", status: "Good Standing", formation_date: "2015-03-02", registered_agent: "", principal_address: "1 MAIN ST, DENVER, CO", officers: [], source_url: "https://data.colorado.gov/x", retrieved_at: "2026-12-19T00:00:00Z" },
+		]),
+	);
+	assert.match(out, /\[1\] WERNER ENTERPRISES INC \(WERN\) \(CIK 0000793074\)\n {4}SEC filer: 3 filings in this search mention the name, filed 2001-04-19 to 2011-02-18 \(forms: 10-K, 8-K\)\n {4}Business location: Omaha, NE\n {4}Incorporated in: NE\n {4}Source: https:\/\/www\.sec\.gov\/x/);
+	assert.match(out, /\[2\] OTHER CO \(CIK 0000111111\)\n {4}SEC filer: 1 filing in this search mentions the name, filed 2020-01-02 \(forms: 4\)\n {4}Other filers named on those filings: JANE DOE/);
+	assert.match(out, /\[3\] ACME TRUCKING LLC\n {4}Jurisdiction: Colorado\n {4}Status: Good Standing\n {4}Formation date: 2015-03-02\n {4}Principal address: 1 MAIN ST, DENVER, CO\n {4}Source:/);
+	// A filing date is never shown as a formation date, and empty fields are left out.
+	assert.doesNotMatch(out, /N\/A|Registered agent|Officers:/);
+	assert.equal((out.match(/Formation date/g) ?? []).length, 1);
+});
